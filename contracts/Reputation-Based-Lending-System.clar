@@ -7,6 +7,12 @@
 (define-constant ERR_INVALID_AMOUNT (err u105))
 (define-constant ERR_INSUFFICIENT_REPUTATION (err u106))
 (define-constant ERR_LOAN_OVERDUE (err u107))
+(define-constant ERR_POLICY_NOT_FOUND (err u108))
+(define-constant ERR_POLICY_INACTIVE (err u109))
+(define-constant ERR_INSUFFICIENT_INSURANCE_FUNDS (err u110))
+
+(define-data-var insurance-pool-balance uint u0)
+(define-data-var total-premiums-collected uint u0)
 
 (define-data-var next-loan-id uint u1)
 (define-data-var total-pool-balance uint u0)
@@ -241,4 +247,105 @@
       reputation-score: reputation-score
     }
   )
+)
+
+
+(define-map insurance-policies
+  uint
+  {
+    loan-id: uint,
+    borrower: principal,
+    coverage-amount: uint,
+    premium-paid: uint,
+    active: bool,
+    created-block: uint
+  }
+)
+
+(define-map user-insurance-contributions
+  principal
+  {
+    total-contributed: uint,
+    contribution-count: uint,
+    last-contribution: uint
+  }
+)
+
+
+(define-public (contribute-to-insurance (amount uint))
+  (let ((current-contribution (default-to {total-contributed: u0, contribution-count: u0, last-contribution: u0} 
+                               (map-get? user-insurance-contributions tx-sender)))
+        (current-rep (get-user-reputation tx-sender)))
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set insurance-pool-balance (+ (var-get insurance-pool-balance) amount))
+    (map-set user-insurance-contributions tx-sender {
+      total-contributed: (+ (get total-contributed current-contribution) amount),
+      contribution-count: (+ (get contribution-count current-contribution) u1),
+      last-contribution: stacks-block-height
+    })
+    (map-set user-reputation tx-sender (merge current-rep {
+      score: (+ (get score current-rep) u5),
+      last-activity: stacks-block-height
+    }))
+    (ok amount)
+  )
+)
+
+(define-public (purchase-loan-insurance (loan-id uint))
+  (let ((loan (unwrap! (map-get? active-loans loan-id) ERR_LOAN_NOT_FOUND))
+        (borrower-rep (get-user-reputation tx-sender))
+        (coverage-amount (get amount loan))
+        (premium (calculate-insurance-premium coverage-amount (get score borrower-rep))))
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (var-set insurance-pool-balance (+ (var-get insurance-pool-balance) premium))
+    (var-set total-premiums-collected (+ (var-get total-premiums-collected) premium))
+    (map-set insurance-policies loan-id {
+      loan-id: loan-id,
+      borrower: tx-sender,
+      coverage-amount: coverage-amount,
+      premium-paid: premium,
+      active: true,
+      created-block: stacks-block-height
+    })
+    (ok premium)
+  )
+)
+
+(define-public (claim-insurance (loan-id uint))
+  (let ((loan (unwrap! (map-get? active-loans loan-id) ERR_LOAN_NOT_FOUND))
+        (policy (unwrap! (map-get? insurance-policies loan-id) ERR_POLICY_NOT_FOUND))
+        (coverage-amount (get coverage-amount policy)))
+    (asserts! (get repaid loan) ERR_LOAN_NOT_DUE)
+    (asserts! (get active policy) ERR_POLICY_INACTIVE)
+    (asserts! (> stacks-block-height (get due-block loan)) ERR_LOAN_NOT_DUE)
+    (asserts! (>= (var-get insurance-pool-balance) coverage-amount) ERR_INSUFFICIENT_INSURANCE_FUNDS)
+    (map-set insurance-policies loan-id (merge policy {active: false}))
+    (var-set insurance-pool-balance (- (var-get insurance-pool-balance) coverage-amount))
+    (var-set total-pool-balance (+ (var-get total-pool-balance) coverage-amount))
+    (ok coverage-amount)
+  )
+)
+
+(define-read-only (calculate-insurance-premium (coverage-amount uint) (reputation-score uint))
+  (let ((base-rate (if (>= reputation-score u200) u100
+                    (if (>= reputation-score u150) u200
+                     (if (>= reputation-score u100) u300 u500)))))
+    (/ (* coverage-amount base-rate) u10000)
+  )
+)
+
+(define-read-only (get-insurance-pool-balance)
+  (var-get insurance-pool-balance)
+)
+
+(define-read-only (get-insurance-policy (loan-id uint))
+  (map-get? insurance-policies loan-id)
+)
+
+(define-read-only (get-user-insurance-stats (user principal))
+  (default-to {total-contributed: u0, contribution-count: u0, last-contribution: u0}
+              (map-get? user-insurance-contributions user))
 )
