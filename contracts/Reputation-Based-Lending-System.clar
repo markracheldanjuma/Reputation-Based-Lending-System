@@ -11,6 +11,9 @@
 (define-constant ERR_POLICY_INACTIVE (err u109))
 (define-constant ERR_INSUFFICIENT_INSURANCE_FUNDS (err u110))
 
+(define-data-var referral-reward-pool uint u0)
+(define-data-var total-referral-rewards-distributed uint u0)
+
 (define-data-var insurance-pool-balance uint u0)
 (define-data-var total-premiums-collected uint u0)
 
@@ -348,4 +351,126 @@
 (define-read-only (get-user-insurance-stats (user principal))
   (default-to {total-contributed: u0, contribution-count: u0, last-contribution: u0}
               (map-get? user-insurance-contributions user))
+)
+
+
+(define-map user-referrals
+  principal
+  {
+    referrer: (optional principal),
+    total-referred: uint,
+    active-referees: uint,
+    total-earned: uint,
+    last-reward: uint
+  }
+)
+
+(define-map referral-earnings
+  principal
+  {
+    pending-rewards: uint,
+    lifetime-earnings: uint,
+    last-claim: uint
+  }
+)
+
+(define-public (register-referral (referrer principal))
+  (let ((existing-referral (get referrer (default-to {referrer: none, total-referred: u0, active-referees: u0, total-earned: u0, last-reward: u0} (map-get? user-referrals tx-sender))))
+        (referrer-data (default-to {referrer: none, total-referred: u0, active-referees: u0, total-earned: u0, last-reward: u0} (map-get? user-referrals referrer))))
+    (asserts! (is-none existing-referral) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq referrer tx-sender)) ERR_UNAUTHORIZED)
+    (asserts! (> (get score (get-user-reputation referrer)) u0) ERR_INSUFFICIENT_REPUTATION)
+    
+    (map-set user-referrals tx-sender {
+      referrer: (some referrer),
+      total-referred: u0,
+      active-referees: u0,
+      total-earned: u0,
+      last-reward: u0
+    })
+    
+    (map-set user-referrals referrer (merge referrer-data {
+      total-referred: (+ (get total-referred referrer-data) u1),
+      active-referees: (+ (get active-referees referrer-data) u1)
+    }))
+    
+    (ok referrer)
+  )
+)
+
+(define-public (fund-referral-pool (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set referral-reward-pool (+ (var-get referral-reward-pool) amount))
+    (ok amount)
+  )
+)
+
+(define-public (process-referral-reward (referee principal))
+  (let ((referee-referral (default-to {referrer: none, total-referred: u0, active-referees: u0, total-earned: u0, last-reward: u0} (map-get? user-referrals referee)))
+        (referrer-opt (get referrer referee-referral)))
+    (match referrer-opt
+      referrer-principal
+      (let ((loan-id-opt (map-get? user-active-loan referee))
+            (referrer-data (default-to {referrer: none, total-referred: u0, active-referees: u0, total-earned: u0, last-reward: u0} (map-get? user-referrals referrer-principal)))
+            (earnings-data (default-to {pending-rewards: u0, lifetime-earnings: u0, last-claim: u0} (map-get? referral-earnings referrer-principal))))
+        (match loan-id-opt
+          loan-id
+          (let ((loan (unwrap! (map-get? active-loans loan-id) ERR_LOAN_NOT_FOUND))
+                (reward-amount (/ (get amount loan) u100)))
+            (asserts! (get repaid loan) ERR_LOAN_NOT_DUE)
+            
+            (map-set referral-earnings referrer-principal (merge earnings-data {
+              pending-rewards: (+ (get pending-rewards earnings-data) reward-amount),
+              lifetime-earnings: (+ (get lifetime-earnings earnings-data) reward-amount)
+            }))
+            
+            (map-set user-referrals referrer-principal (merge referrer-data {
+              total-earned: (+ (get total-earned referrer-data) reward-amount),
+              last-reward: stacks-block-height
+            }))
+            
+            (ok reward-amount)
+          )
+          ERR_LOAN_NOT_FOUND
+        )
+      )
+      ERR_LOAN_NOT_FOUND
+    )
+  )
+)
+
+(define-public (claim-referral-rewards)
+  (let ((earnings-data (default-to {pending-rewards: u0, lifetime-earnings: u0, last-claim: u0} (map-get? referral-earnings tx-sender)))
+        (pending-amount (get pending-rewards earnings-data)))
+    (asserts! (> pending-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (var-get referral-reward-pool) pending-amount) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? pending-amount tx-sender tx-sender)))
+    
+    (map-set referral-earnings tx-sender (merge earnings-data {
+      pending-rewards: u0,
+      last-claim: stacks-block-height
+    }))
+    
+    (var-set referral-reward-pool (- (var-get referral-reward-pool) pending-amount))
+    (var-set total-referral-rewards-distributed (+ (var-get total-referral-rewards-distributed) pending-amount))
+    
+    (ok pending-amount)
+  )
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (default-to {referrer: none, total-referred: u0, active-referees: u0, total-earned: u0, last-reward: u0}
+              (map-get? user-referrals user))
+)
+
+(define-read-only (get-referral-earnings (user principal))
+  (default-to {pending-rewards: u0, lifetime-earnings: u0, last-claim: u0}
+              (map-get? referral-earnings user))
+)
+
+(define-read-only (get-referral-pool-balance)
+  (var-get referral-reward-pool)
 )
