@@ -20,6 +20,11 @@
 (define-data-var next-loan-id uint u1)
 (define-data-var total-pool-balance uint u0)
 
+(define-data-var total-loans-issued uint u0)
+(define-data-var total-defaults uint u0)
+(define-data-var total-interest-collected uint u0)
+(define-data-var system-start-block uint u0)
+
 (define-map user-reputation
   principal
   {
@@ -473,4 +478,72 @@
 
 (define-read-only (get-referral-pool-balance)
   (var-get referral-reward-pool)
+)
+
+
+(define-map daily-analytics
+  uint
+  {
+    loans-issued: uint,
+    loans-repaid: uint,
+    defaults: uint,
+    volume: uint,
+    interest-collected: uint,
+    active-users: uint
+  }
+)
+
+(define-public (initialize-analytics)
+  (begin
+    (var-set system-start-block stacks-block-height)
+    (ok true)
+  )
+)
+
+(define-private (update-daily-analytics (loans-delta uint) (repaid-delta uint) (defaults-delta uint) (volume-delta uint) (interest-delta uint))
+  (let ((today (/ stacks-block-height u144))
+        (current-data (default-to {loans-issued: u0, loans-repaid: u0, defaults: u0, volume: u0, interest-collected: u0, active-users: u0} 
+                                  (map-get? daily-analytics today))))
+    (map-set daily-analytics today {
+      loans-issued: (+ (get loans-issued current-data) loans-delta),
+      loans-repaid: (+ (get loans-repaid current-data) repaid-delta),
+      defaults: (+ (get defaults current-data) defaults-delta),
+      volume: (+ (get volume current-data) volume-delta),
+      interest-collected: (+ (get interest-collected current-data) interest-delta),
+      active-users: (get active-users current-data)
+    })
+  )
+)
+
+(define-read-only (get-platform-metrics)
+  {
+    total-loans-issued: (var-get total-loans-issued),
+    total-defaults: (var-get total-defaults),
+    total-interest-collected: (var-get total-interest-collected),
+    current-pool-balance: (var-get total-pool-balance),
+    insurance-pool-balance: (var-get insurance-pool-balance),
+    referral-pool-balance: (var-get referral-reward-pool),
+    system-uptime-blocks: (- stacks-block-height (var-get system-start-block))
+  }
+)
+
+(define-read-only (get-performance-ratios)
+  (let ((total-issued (var-get total-loans-issued))
+        (default-count (var-get total-defaults)))
+    {
+      default-rate: (if (> total-issued u0) (/ (* default-count u10000) total-issued) u0),
+      repayment-rate: (if (> total-issued u0) (/ (* (- total-issued default-count) u10000) total-issued) u0),
+      pool-utilization: (if (> (+ (var-get total-pool-balance) (var-get total-interest-collected)) u0)
+                          (/ (* (var-get total-interest-collected) u10000) 
+                             (+ (var-get total-pool-balance) (var-get total-interest-collected))) u0)
+    }
+  )
+)
+
+(define-read-only (get-daily-analytics (day uint))
+  (map-get? daily-analytics day)
+)
+
+(define-read-only (get-current-day-analytics)
+  (get-daily-analytics (/ stacks-block-height u144))
 )
