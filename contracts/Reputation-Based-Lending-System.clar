@@ -11,6 +11,10 @@
 (define-constant ERR_POLICY_INACTIVE (err u109))
 (define-constant ERR_INSUFFICIENT_INSURANCE_FUNDS (err u110))
 
+
+(define-constant ERR_ALREADY_EXTENDED (err u111))
+(define-constant ERR_EXTENSION_NOT_ALLOWED (err u112))
+
 (define-data-var referral-reward-pool uint u0)
 (define-data-var total-referral-rewards-distributed uint u0)
 
@@ -546,4 +550,95 @@
 
 (define-read-only (get-current-day-analytics)
   (get-daily-analytics (/ stacks-block-height u144))
+)
+
+(define-map loan-extensions
+  uint
+  {
+    extended: bool,
+    extension-blocks: uint,
+    fee-paid: uint,
+    extension-timestamp: uint
+  }
+)
+
+(define-public (extend-loan-duration)
+  (let (
+    (loan-id-opt (map-get? user-active-loan tx-sender))
+    (loan-id (unwrap! loan-id-opt ERR_LOAN_NOT_FOUND))
+    (loan (unwrap! (map-get? active-loans loan-id) ERR_LOAN_NOT_FOUND))
+    (borrower-rep (get-user-reputation tx-sender))
+    (reputation-score (get score borrower-rep))
+    (extension-record (default-to {extended: false, extension-blocks: u0, fee-paid: u0, extension-timestamp: u0} 
+                                   (map-get? loan-extensions loan-id)))
+    (extension-fee (calculate-extension-fee (get amount loan) reputation-score))
+    (extension-duration (calculate-extension-duration reputation-score))
+  )
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+    (asserts! (not (get extended extension-record)) ERR_ALREADY_EXTENDED)
+    (asserts! (< stacks-block-height (get due-block loan)) ERR_LOAN_OVERDUE)
+    
+    (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+    
+    (map-set active-loans loan-id (merge loan {
+      due-block: (+ (get due-block loan) extension-duration)
+    }))
+    
+    (map-set loan-extensions loan-id {
+      extended: true,
+      extension-blocks: extension-duration,
+      fee-paid: extension-fee,
+      extension-timestamp: stacks-block-height
+    })
+    
+    (map-set user-reputation tx-sender (merge borrower-rep {
+      score: (if (>= (get score borrower-rep) u10) (- (get score borrower-rep) u10) u0),
+      last-activity: stacks-block-height
+    }))
+    
+    (var-set total-pool-balance (+ (var-get total-pool-balance) extension-fee))
+    
+    (ok {fee: extension-fee, new-due-block: (+ (get due-block loan) extension-duration)})
+  )
+)
+
+(define-read-only (calculate-extension-fee (loan-amount uint) (reputation-score uint))
+  (let ((fee-rate (if (>= reputation-score u200) u200
+                   (if (>= reputation-score u150) u300
+                    (if (>= reputation-score u100) u500 u800)))))
+    (/ (* loan-amount fee-rate) u10000)
+  )
+)
+
+(define-read-only (calculate-extension-duration (reputation-score uint))
+  (if (>= reputation-score u200) u504
+   (if (>= reputation-score u150) u360
+    (if (>= reputation-score u100) u252 u144)))
+)
+
+(define-read-only (get-extension-details (loan-id uint))
+  (map-get? loan-extensions loan-id)
+)
+
+(define-read-only (preview-extension-terms (user principal))
+  (let ((loan-id-opt (map-get? user-active-loan user)))
+    (match loan-id-opt
+      loan-id
+      (let ((loan (map-get? active-loans loan-id))
+            (reputation-score (get score (get-user-reputation user))))
+        (match loan
+          loan-data
+          (some {
+            extension-fee: (calculate-extension-fee (get amount loan-data) reputation-score),
+            extension-blocks: (calculate-extension-duration reputation-score),
+            current-due-block: (get due-block loan-data),
+            reputation-penalty: u10
+          })
+          none
+        )
+      )
+      none
+    )
+  )
 )
